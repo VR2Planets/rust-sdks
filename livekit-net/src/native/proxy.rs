@@ -37,6 +37,24 @@ use tokio::{
 
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
+/// A direct connection, through the extra root certificates when some are set.
+async fn connect_direct(
+    request: http::Request<()>,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, TransportError> {
+    #[cfg(any(feature = "rustls-tls-native-roots", feature = "rustls-tls-webpki-roots"))]
+    if let Some(config) = super::tls::rustls_config_with_extra_roots() {
+        let connector = tokio_tungstenite::Connector::Rustls(config);
+        let (ws_stream, _) =
+            tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector))
+                .await
+                .map_err(map_ws_err)?;
+        return Ok(ws_stream);
+    }
+
+    let (ws_stream, _) = connect_async(request).await.map_err(map_ws_err)?;
+    Ok(ws_stream)
+}
+
 use tokio::net::TcpStream;
 
 pub(super) async fn connect_ws(
@@ -178,6 +196,7 @@ pub(super) async fn connect_ws(
                     log::debug!(
                         "Added {added}/{total} native root certificates ({ignored} ignored)"
                     );
+                    super::tls::add_extra_roots(&mut root_store);
 
                     let tls_config = rustls::ClientConfig::builder()
                         .with_root_certificates(root_store)
@@ -215,13 +234,11 @@ pub(super) async fn connect_ws(
             ws_stream
         } else {
             // Proxy var is empty, connect directly
-            let (ws_stream, _) = connect_async(request).await.map_err(map_ws_err)?;
-            ws_stream
+            connect_direct(request).await?
         }
     } else {
         // No proxy env var set, connect directly
-        let (ws_stream, _) = connect_async(request).await.map_err(map_ws_err)?;
-        ws_stream
+        connect_direct(request).await?
     };
 
     Ok(ws_stream)

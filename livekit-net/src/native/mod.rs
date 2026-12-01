@@ -14,6 +14,7 @@
 
 mod connection;
 mod proxy;
+mod tls;
 
 use crate::{
     Header, HttpClient, HttpMethod, HttpResponse, TransportError, WsClient, WsConnectResult,
@@ -111,7 +112,9 @@ impl HttpClient for NativeTransport {
         body: Option<Vec<u8>>,
     ) -> Result<HttpResponse, TransportError> {
         {
-            let client = &self.http;
+            // A client of its own while extra roots are set: the pooled one keeps the roots it was built with.
+            let with_extra_roots = self::tls::http_client_with_extra_roots()?;
+            let client = with_extra_roots.as_ref().unwrap_or(&self.http);
             let mut req = match method {
                 HttpMethod::Get => client.get(&url),
                 HttpMethod::Post => client.post(&url),

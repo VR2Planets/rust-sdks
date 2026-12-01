@@ -23,7 +23,7 @@ pub use transport::{
 };
 pub use types::{Header, HttpResponse, TransportError};
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 #[cfg(feature = "uniffi")]
 uniffi::setup_scaffolding!();
@@ -42,6 +42,97 @@ pub fn redact_url(url: &url::Url) -> String {
 
 static WS: OnceLock<Arc<dyn WsClient>> = OnceLock::new();
 static HTTP: OnceLock<Arc<dyn HttpClient>> = OnceLock::new();
+static EXTRA_ROOTS: RwLock<Vec<Vec<u8>>> = RwLock::new(Vec::new());
+
+/// Environment variable naming a PEM file of root certificates trusted on top of
+/// the built-in ones, like Node's `NODE_EXTRA_CA_CERTS`. Read at every new
+/// connection, so a host can rewrite the file between connections.
+pub const EXTRA_CA_CERTS_ENV: &str = "LIVEKIT_EXTRA_CA_CERTS";
+
+/// Trust these root certificates (DER) on top of the built-in ones, for every new
+/// signalling connection of the native transport (WebSocket and HTTP). Replaces
+/// the previous set; an empty set restores the default behaviour.
+///
+/// The built-in roots depend on the TLS feature: the operating system store with
+/// `rustls-tls-native-roots`, Mozilla's bundle with `rustls-tls-webpki-roots`
+/// (Android, iOS), where a private CA cannot be added otherwise, e.g. a server
+/// installed on a private network with its own CA. The certificates must be
+/// authorities: they become trust anchors, they do not pin a server certificate.
+///
+/// Ignored by the `native-tls` backends, and by a host-registered transport.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn set_extra_root_certificates(certificates: Vec<Vec<u8>>) {
+    *EXTRA_ROOTS.write().unwrap_or_else(|e| e.into_inner()) = certificates;
+}
+
+/// The root certificates (DER) trusted on top of the built-in ones: those of
+/// [`set_extra_root_certificates`], then those of the file [`EXTRA_CA_CERTS_ENV`]
+/// names.
+pub fn extra_root_certificates() -> Vec<Vec<u8>> {
+    let mut certificates = EXTRA_ROOTS.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Ok(path) = std::env::var(EXTRA_CA_CERTS_ENV) {
+        if !path.is_empty() {
+            match std::fs::read_to_string(&path) {
+                Ok(pem) => {
+                    let found = pem_certificates(&pem);
+                    if found.is_empty() {
+                        log::warn!("{EXTRA_CA_CERTS_ENV}: no certificate in {path}");
+                    }
+                    certificates.extend(found);
+                }
+                Err(e) => log::warn!("{EXTRA_CA_CERTS_ENV}: cannot read {path}: {e}"),
+            }
+        }
+    }
+    certificates
+}
+
+/// The DER bodies of the `CERTIFICATE` blocks of a PEM text; a block that does
+/// not decode is skipped.
+pub fn pem_certificates(pem: &str) -> Vec<Vec<u8>> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut result = Vec::new();
+    let mut rest = pem;
+    while let Some(start) = rest.find(BEGIN) {
+        let body = &rest[start + BEGIN.len()..];
+        let Some(end) = body.find(END) else { break };
+        let base64: String = body[..end].chars().filter(|c| !c.is_whitespace()).collect();
+        match decode_base64(&base64) {
+            Some(der) => result.push(der),
+            None => log::warn!("skipping a PEM certificate that does not decode"),
+        }
+        rest = &body[end + END.len()..];
+    }
+    result
+}
+
+/// Standard base64 with padding, the encoding of PEM bodies.
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    fn value(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = text.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let (mut buffer, mut bits) = (0u32, 0u32);
+    for &c in bytes {
+        buffer = (buffer << 6) | value(c)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
 
 /// Register the process-wide WebSocket client. Call once at startup, before the
 /// first `connect`. A later call is ignored (first registration wins).
